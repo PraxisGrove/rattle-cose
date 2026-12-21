@@ -1,0 +1,6 @@
+from RattleGenerated.Prelude use Bool, leb, ℕ
+
+-- Valid COSE Ed25519 / ES256 signature byte length invariant: sig_len == 64.
+abbrev pub valid_cose_sig64_len : ℕ → Bool
+valid_cose_sig64_len sig_len =
+  if leb 64 sig_len then leb sig_len 64 else Bool.false

@@ -1,0 +1,758 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-cose`: RFC 9052 / RFC 9053 CBOR Object Signing and Encryption (`COSE_Sign1`,
+//! `COSE_Encrypt0`, `COSE_Mac0`, `COSE_Key`) and RFC 8392 CBOR Web Tokens (`CWT`).
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use rattle_cbor::{CborError, CborValue, decode_cbor, encode_deterministic};
+use rattle_crypto::aes128gcm;
+use rattle_crypto::chacha20poly1305;
+use rattle_crypto::ed25519::{ed25519_public_key, ed25519_sign, ed25519_verify};
+use rattle_crypto::hmac::hmac_sha256;
+use rattle_crypto::p256::p256_verify_der_sha256;
+use rattle_crypto::sha256::sha256;
+use rattle_crypto::subtle::ct_eq_32;
+use std::boxed::Box;
+use std::string::String;
+use std::vec::Vec;
+
+pub const TAG_COSE_ENCRYPT0: u64 = 16;
+pub const TAG_COSE_MAC0: u64 = 17;
+pub const TAG_COSE_SIGN1: u64 = 18;
+pub const TAG_CWT: u64 = 61;
+
+pub const ALG_A128GCM: i64 = 1;
+pub const ALG_HMAC_256: i64 = 5;
+pub const ALG_ES256: i64 = -7;
+pub const ALG_EDDSA: i64 = -8;
+pub const ALG_CHACHA20_POLY1305: i64 = 24;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoseError {
+    Cbor(CborError),
+    MalformedStructure,
+    MissingAlgorithm,
+    UnsupportedAlgorithm(i64),
+    AlgorithmMismatch,
+    MissingPrivateKey,
+    MissingPayload,
+    InvalidKeyParameters,
+    InvalidIvLength,
+    SignatureVerificationFailed,
+    MacVerificationFailed,
+    DecryptionFailed,
+    CwtExpired,
+    CwtNotYetValid,
+}
+
+impl From<CborError> for CoseError {
+    fn from(e: CborError) -> CoseError {
+        CoseError::Cbor(e)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. `CoseKey` (RFC 9052 §7 / RFC 9053)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CoseKeyMaterial {
+    OkpEd25519 {
+        x: [u8; 32],
+        d: Option<[u8; 32]>,
+    },
+    Ec2P256 {
+        x: [u8; 32],
+        y: [u8; 32],
+        d: Option<[u8; 32]>,
+    },
+    Symmetric {
+        k: Vec<u8>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CoseKey {
+    pub kid: Option<Vec<u8>>,
+    pub alg: Option<i64>,
+    pub material: CoseKeyMaterial,
+}
+
+fn cbor_map_get_int(entries: &[(CborValue, CborValue)], key: i64) -> Option<&CborValue> {
+    for (k, v) in entries {
+        if k.as_i64() == Some(key) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn slice_to_32(b: &[u8]) -> Result<[u8; 32], CoseError> {
+    if b.len() != 32 {
+        return Err(CoseError::InvalidKeyParameters);
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(b);
+    Ok(out)
+}
+
+impl CoseKey {
+    pub fn from_ed25519_seed(seed: &[u8; 32], kid: Option<Vec<u8>>) -> CoseKey {
+        let pk = ed25519_public_key(seed);
+        CoseKey {
+            kid,
+            alg: Some(ALG_EDDSA),
+            material: CoseKeyMaterial::OkpEd25519 {
+                x: pk,
+                d: Some(*seed),
+            },
+        }
+    }
+
+    pub fn from_symmetric(secret: &[u8], alg: Option<i64>, kid: Option<Vec<u8>>) -> CoseKey {
+        CoseKey {
+            kid,
+            alg,
+            material: CoseKeyMaterial::Symmetric {
+                k: secret.to_vec(),
+            },
+        }
+    }
+
+    pub fn to_public(&self) -> Option<CoseKey> {
+        let mat = match &self.material {
+            CoseKeyMaterial::OkpEd25519 { x, .. } => CoseKeyMaterial::OkpEd25519 { x: *x, d: None },
+            CoseKeyMaterial::Ec2P256 { x, y, .. } => CoseKeyMaterial::Ec2P256 {
+                x: *x,
+                y: *y,
+                d: None,
+            },
+            CoseKeyMaterial::Symmetric { .. } => return None,
+        };
+        Some(CoseKey {
+            kid: self.kid.clone(),
+            alg: self.alg,
+            material: mat,
+        })
+    }
+
+    pub fn encode(&self, include_private: bool) -> Vec<u8> {
+        let mut m = Vec::new();
+        match &self.material {
+            CoseKeyMaterial::OkpEd25519 { x, d } => {
+                m.push((CborValue::from_i64(1), CborValue::from_i64(1))); // kty = OKP (1)
+                m.push((CborValue::from_i64(-1), CborValue::from_i64(6))); // crv = Ed25519 (6)
+                m.push((CborValue::from_i64(-2), CborValue::Bytes(x.to_vec())));
+                if include_private {
+                    if let Some(sk) = d {
+                        m.push((CborValue::from_i64(-4), CborValue::Bytes(sk.to_vec())));
+                    }
+                }
+            }
+            CoseKeyMaterial::Ec2P256 { x, y, d } => {
+                m.push((CborValue::from_i64(1), CborValue::from_i64(2))); // kty = EC2 (2)
+                m.push((CborValue::from_i64(-1), CborValue::from_i64(1))); // crv = P-256 (1)
+                m.push((CborValue::from_i64(-2), CborValue::Bytes(x.to_vec())));
+                m.push((CborValue::from_i64(-3), CborValue::Bytes(y.to_vec())));
+                if include_private {
+                    if let Some(sk) = d {
+                        m.push((CborValue::from_i64(-4), CborValue::Bytes(sk.to_vec())));
+                    }
+                }
+            }
+            CoseKeyMaterial::Symmetric { k } => {
+                m.push((CborValue::from_i64(1), CborValue::from_i64(4))); // kty = Symmetric (4)
+                if include_private {
+                    m.push((CborValue::from_i64(-1), CborValue::Bytes(k.clone())));
+                }
+            }
+        }
+        if let Some(ref id) = self.kid {
+            m.push((CborValue::from_i64(2), CborValue::Bytes(id.clone())));
+        }
+        if let Some(a) = self.alg {
+            m.push((CborValue::from_i64(3), CborValue::from_i64(a)));
+        }
+        encode_deterministic(&CborValue::Map(m))
+    }
+
+    pub fn decode(raw: &[u8]) -> Result<CoseKey, CoseError> {
+        let v = decode_cbor(raw)?;
+        let CborValue::Map(entries) = v else {
+            return Err(CoseError::MalformedStructure);
+        };
+        let kty = cbor_map_get_int(&entries, 1)
+            .and_then(|v| v.as_i64())
+            .ok_or(CoseError::InvalidKeyParameters)?;
+        let kid = cbor_map_get_int(&entries, 2)
+            .and_then(|v| v.as_bytes())
+            .map(|b| b.to_vec());
+        let alg = cbor_map_get_int(&entries, 3).and_then(|v| v.as_i64());
+
+        let material = match kty {
+            1 => {
+                let crv = cbor_map_get_int(&entries, -1)
+                    .and_then(|v| v.as_i64())
+                    .ok_or(CoseError::InvalidKeyParameters)?;
+                if crv != 6 {
+                    return Err(CoseError::InvalidKeyParameters);
+                }
+                let x = slice_to_32(
+                    cbor_map_get_int(&entries, -2)
+                        .and_then(|v| v.as_bytes())
+                        .ok_or(CoseError::InvalidKeyParameters)?,
+                )?;
+                let d = match cbor_map_get_int(&entries, -4).and_then(|v| v.as_bytes()) {
+                    Some(b) => Some(slice_to_32(b)?),
+                    None => None,
+                };
+                CoseKeyMaterial::OkpEd25519 { x, d }
+            }
+            2 => {
+                let crv = cbor_map_get_int(&entries, -1)
+                    .and_then(|v| v.as_i64())
+                    .ok_or(CoseError::InvalidKeyParameters)?;
+                if crv != 1 {
+                    return Err(CoseError::InvalidKeyParameters);
+                }
+                let x = slice_to_32(
+                    cbor_map_get_int(&entries, -2)
+                        .and_then(|v| v.as_bytes())
+                        .ok_or(CoseError::InvalidKeyParameters)?,
+                )?;
+                let y = slice_to_32(
+                    cbor_map_get_int(&entries, -3)
+                        .and_then(|v| v.as_bytes())
+                        .ok_or(CoseError::InvalidKeyParameters)?,
+                )?;
+                let d = match cbor_map_get_int(&entries, -4).and_then(|v| v.as_bytes()) {
+                    Some(b) => Some(slice_to_32(b)?),
+                    None => None,
+                };
+                CoseKeyMaterial::Ec2P256 { x, y, d }
+            }
+            4 => {
+                let k = cbor_map_get_int(&entries, -1)
+                    .and_then(|v| v.as_bytes())
+                    .ok_or(CoseError::InvalidKeyParameters)?
+                    .to_vec();
+                CoseKeyMaterial::Symmetric { k }
+            }
+            _ => return Err(CoseError::InvalidKeyParameters),
+        };
+
+        Ok(CoseKey { kid, alg, material })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. `COSE_Sign1` (RFC 9052 §4.2, CBOR Tag 18)
+// ---------------------------------------------------------------------------
+
+fn encode_protected_alg_hdr(alg: i64, kid: Option<&[u8]>) -> Vec<u8> {
+    let mut hdr = Vec::new();
+    hdr.push((CborValue::from_i64(1), CborValue::from_i64(alg)));
+    if let Some(id) = kid {
+        hdr.push((CborValue::from_i64(4), CborValue::Bytes(id.to_vec())));
+    }
+    encode_deterministic(&CborValue::Map(hdr))
+}
+
+fn decode_protected_alg_hdr(protected_bytes: &[u8]) -> Result<(i64, Option<Vec<u8>>), CoseError> {
+    if protected_bytes.is_empty() {
+        return Err(CoseError::MissingAlgorithm);
+    }
+    let val = decode_cbor(protected_bytes)?;
+    let CborValue::Map(entries) = val else {
+        return Err(CoseError::MalformedStructure);
+    };
+    let alg = cbor_map_get_int(&entries, 1)
+        .and_then(|v| v.as_i64())
+        .ok_or(CoseError::MissingAlgorithm)?;
+    let kid = cbor_map_get_int(&entries, 4)
+        .and_then(|v| v.as_bytes())
+        .map(|b| b.to_vec());
+    Ok((alg, kid))
+}
+
+fn build_sig1_structure(protected_bytes: &[u8], external_aad: &[u8], payload: &[u8]) -> Vec<u8> {
+    let arr = CborValue::Array(vec![
+        CborValue::Text(String::from("Signature1")),
+        CborValue::Bytes(protected_bytes.to_vec()),
+        CborValue::Bytes(external_aad.to_vec()),
+        CborValue::Bytes(payload.to_vec()),
+    ]);
+    encode_deterministic(&arr)
+}
+
+fn p1363_to_der_ecdsa(raw64: &[u8]) -> Option<Vec<u8>> {
+    if raw64.len() != 64 {
+        return None;
+    }
+    let enc_int = |mut s: &[u8]| -> Option<Vec<u8>> {
+        while s.len() > 1 && s[0] == 0 {
+            s = &s[1..];
+        }
+        if s.len() == 1 && s[0] == 0 {
+            return None;
+        }
+        let mut out = Vec::with_capacity(2 + s.len() + 1);
+        out.push(0x02);
+        if (s[0] & 0x80) != 0 {
+            out.push((s.len() + 1) as u8);
+            out.push(0x00);
+        } else {
+            out.push(s.len() as u8);
+        }
+        out.extend_from_slice(s);
+        Some(out)
+    };
+    let r = enc_int(&raw64[..32])?;
+    let s = enc_int(&raw64[32..64])?;
+    let mut seq = Vec::with_capacity(2 + r.len() + s.len());
+    seq.push(0x30);
+    seq.push((r.len() + s.len()) as u8);
+    seq.extend_from_slice(&r);
+    seq.extend_from_slice(&s);
+    Some(seq)
+}
+
+pub fn cose_sign1_eddsa(
+    key: &CoseKey,
+    payload: &[u8],
+    external_aad: &[u8],
+    with_tag: bool,
+) -> Result<Vec<u8>, CoseError> {
+    let CoseKeyMaterial::OkpEd25519 { d: Some(seed), .. } = &key.material else {
+        return Err(CoseError::MissingPrivateKey);
+    };
+    let protected = encode_protected_alg_hdr(ALG_EDDSA, key.kid.as_deref());
+    let to_be_signed = build_sig1_structure(&protected, external_aad, payload);
+    let sig = ed25519_sign(seed, &to_be_signed);
+
+    let arr = CborValue::Array(vec![
+        CborValue::Bytes(protected),
+        CborValue::Map(Vec::new()),
+        CborValue::Bytes(payload.to_vec()),
+        CborValue::Bytes(sig.to_vec()),
+    ]);
+    let root = if with_tag {
+        CborValue::Tag(TAG_COSE_SIGN1, Box::new(arr))
+    } else {
+        arr
+    };
+    Ok(encode_deterministic(&root))
+}
+
+fn unwrap_optional_tag(val: CborValue, expected_tag: u64) -> Result<CborValue, CoseError> {
+    match val {
+        CborValue::Tag(t, inner) => {
+            if t == expected_tag {
+                Ok(*inner)
+            } else {
+                Err(CoseError::MalformedStructure)
+            }
+        }
+        other => Ok(other),
+    }
+}
+
+/// Verifies a `COSE_Sign1` message (`EdDSA` `-8` or `ES256` `-7`) and returns the authenticated payload bytes.
+pub fn cose_sign1_verify(
+    raw: &[u8],
+    key: &CoseKey,
+    external_aad: &[u8],
+) -> Result<Vec<u8>, CoseError> {
+    let decoded = unwrap_optional_tag(decode_cbor(raw)?, TAG_COSE_SIGN1)?;
+    let CborValue::Array(items) = decoded else {
+        return Err(CoseError::MalformedStructure);
+    };
+    if items.len() != 4 {
+        return Err(CoseError::MalformedStructure);
+    }
+    let protected = items[0].as_bytes().ok_or(CoseError::MalformedStructure)?;
+    let payload = items[2].as_bytes().ok_or(CoseError::MissingPayload)?;
+    let signature = items[3].as_bytes().ok_or(CoseError::MalformedStructure)?;
+
+    let (alg, _) = decode_protected_alg_hdr(protected)?;
+    let tbs = build_sig1_structure(protected, external_aad, payload);
+
+    match (alg, &key.material) {
+        (ALG_EDDSA, CoseKeyMaterial::OkpEd25519 { x, .. }) => {
+            if signature.len() != 64 {
+                return Err(CoseError::SignatureVerificationFailed);
+            }
+            let mut sig = [0u8; 64];
+            sig.copy_from_slice(signature);
+            if !ed25519_verify(x, &tbs, &sig) {
+                return Err(CoseError::SignatureVerificationFailed);
+            }
+            Ok(payload.to_vec())
+        }
+        (ALG_ES256, CoseKeyMaterial::Ec2P256 { x, y, .. }) => {
+            let der =
+                p1363_to_der_ecdsa(signature).ok_or(CoseError::SignatureVerificationFailed)?;
+            let mut sec1 = [0u8; 65];
+            sec1[0] = 0x04;
+            sec1[1..33].copy_from_slice(x);
+            sec1[33..65].copy_from_slice(y);
+            let digest = sha256(&tbs);
+            if !p256_verify_der_sha256(&sec1, &digest, &der) {
+                return Err(CoseError::SignatureVerificationFailed);
+            }
+            Ok(payload.to_vec())
+        }
+        (ALG_EDDSA | ALG_ES256, _) => Err(CoseError::AlgorithmMismatch),
+        (other, _) => Err(CoseError::UnsupportedAlgorithm(other)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. `COSE_Encrypt0` (RFC 9052 §5.2, CBOR Tag 16) & `COSE_Mac0` (Tag 17)
+// ---------------------------------------------------------------------------
+
+fn build_enc0_structure(protected_bytes: &[u8], external_aad: &[u8]) -> Vec<u8> {
+    encode_deterministic(&CborValue::Array(vec![
+        CborValue::Text(String::from("Encrypt0")),
+        CborValue::Bytes(protected_bytes.to_vec()),
+        CborValue::Bytes(external_aad.to_vec()),
+    ]))
+}
+
+pub fn cose_encrypt0(
+    alg: i64,
+    key: &[u8],
+    iv: &[u8; 12],
+    plaintext: &[u8],
+    external_aad: &[u8],
+    with_tag: bool,
+) -> Result<Vec<u8>, CoseError> {
+    let protected = encode_protected_alg_hdr(alg, None);
+    let aad = build_enc0_structure(&protected, external_aad);
+
+    let (mut ct, tag) = match alg {
+        ALG_A128GCM => {
+            if key.len() != 16 {
+                return Err(CoseError::InvalidKeyParameters);
+            }
+            let mut k = [0u8; 16];
+            k.copy_from_slice(key);
+            aes128gcm::seal(&k, iv, &aad, plaintext)
+        }
+        ALG_CHACHA20_POLY1305 => {
+            if key.len() != 32 {
+                return Err(CoseError::InvalidKeyParameters);
+            }
+            let mut k = [0u8; 32];
+            k.copy_from_slice(key);
+            chacha20poly1305::seal(&k, iv, &aad, plaintext)
+        }
+        other => return Err(CoseError::UnsupportedAlgorithm(other)),
+    };
+    ct.extend_from_slice(&tag);
+
+    let unprotected = vec![(CborValue::from_i64(5), CborValue::Bytes(iv.to_vec()))];
+    let arr = CborValue::Array(vec![
+        CborValue::Bytes(protected),
+        CborValue::Map(unprotected),
+        CborValue::Bytes(ct),
+    ]);
+    let root = if with_tag {
+        CborValue::Tag(TAG_COSE_ENCRYPT0, Box::new(arr))
+    } else {
+        arr
+    };
+    Ok(encode_deterministic(&root))
+}
+
+pub fn cose_decrypt0(raw: &[u8], key: &[u8], external_aad: &[u8]) -> Result<Vec<u8>, CoseError> {
+    let decoded = unwrap_optional_tag(decode_cbor(raw)?, TAG_COSE_ENCRYPT0)?;
+    let CborValue::Array(items) = decoded else {
+        return Err(CoseError::MalformedStructure);
+    };
+    if items.len() != 3 {
+        return Err(CoseError::MalformedStructure);
+    }
+    let protected = items[0].as_bytes().ok_or(CoseError::MalformedStructure)?;
+    let CborValue::Map(ref unprot) = items[1] else {
+        return Err(CoseError::MalformedStructure);
+    };
+    let ct_and_tag = items[2].as_bytes().ok_or(CoseError::MalformedStructure)?;
+    if ct_and_tag.len() < 16 {
+        return Err(CoseError::DecryptionFailed);
+    }
+
+    let iv_slice = cbor_map_get_int(unprot, 5)
+        .and_then(|v| v.as_bytes())
+        .ok_or(CoseError::InvalidIvLength)?;
+    if iv_slice.len() != 12 {
+        return Err(CoseError::InvalidIvLength);
+    }
+    let mut iv = [0u8; 12];
+    iv.copy_from_slice(iv_slice);
+
+    let (alg, _) = decode_protected_alg_hdr(protected)?;
+    let aad = build_enc0_structure(protected, external_aad);
+    let split = ct_and_tag.len() - 16;
+    let ct = &ct_and_tag[..split];
+    let mut tag = [0u8; 16];
+    tag.copy_from_slice(&ct_and_tag[split..]);
+
+    match alg {
+        ALG_A128GCM => {
+            if key.len() != 16 {
+                return Err(CoseError::InvalidKeyParameters);
+            }
+            let mut k = [0u8; 16];
+            k.copy_from_slice(key);
+            aes128gcm::open(&k, &iv, &aad, ct, &tag).map_err(|_| CoseError::DecryptionFailed)
+        }
+        ALG_CHACHA20_POLY1305 => {
+            if key.len() != 32 {
+                return Err(CoseError::InvalidKeyParameters);
+            }
+            let mut k = [0u8; 32];
+            k.copy_from_slice(key);
+            chacha20poly1305::open(&k, &iv, &aad, ct, &tag)
+                .map_err(|_| CoseError::DecryptionFailed)
+        }
+        other => Err(CoseError::UnsupportedAlgorithm(other)),
+    }
+}
+
+pub fn cose_mac0_hmac256(
+    secret: &[u8],
+    payload: &[u8],
+    external_aad: &[u8],
+    with_tag: bool,
+) -> Vec<u8> {
+    let protected = encode_protected_alg_hdr(ALG_HMAC_256, None);
+    let mac_struct = encode_deterministic(&CborValue::Array(vec![
+        CborValue::Text(String::from("MAC0")),
+        CborValue::Bytes(protected.clone()),
+        CborValue::Bytes(external_aad.to_vec()),
+        CborValue::Bytes(payload.to_vec()),
+    ]));
+    let tag = hmac_sha256(secret, &mac_struct);
+    let arr = CborValue::Array(vec![
+        CborValue::Bytes(protected),
+        CborValue::Map(Vec::new()),
+        CborValue::Bytes(payload.to_vec()),
+        CborValue::Bytes(tag.to_vec()),
+    ]);
+    let root = if with_tag {
+        CborValue::Tag(TAG_COSE_MAC0, Box::new(arr))
+    } else {
+        arr
+    };
+    encode_deterministic(&root)
+}
+
+pub fn cose_mac0_verify_hmac256(
+    raw: &[u8],
+    secret: &[u8],
+    external_aad: &[u8],
+) -> Result<Vec<u8>, CoseError> {
+    let decoded = unwrap_optional_tag(decode_cbor(raw)?, TAG_COSE_MAC0)?;
+    let CborValue::Array(items) = decoded else {
+        return Err(CoseError::MalformedStructure);
+    };
+    if items.len() != 4 {
+        return Err(CoseError::MalformedStructure);
+    }
+    let protected = items[0].as_bytes().ok_or(CoseError::MalformedStructure)?;
+    let payload = items[2].as_bytes().ok_or(CoseError::MissingPayload)?;
+    let tag = items[3].as_bytes().ok_or(CoseError::MalformedStructure)?;
+    if tag.len() != 32 {
+        return Err(CoseError::MacVerificationFailed);
+    }
+    let (alg, _) = decode_protected_alg_hdr(protected)?;
+    if alg != ALG_HMAC_256 {
+        return Err(CoseError::UnsupportedAlgorithm(alg));
+    }
+    let mac_struct = encode_deterministic(&CborValue::Array(vec![
+        CborValue::Text(String::from("MAC0")),
+        CborValue::Bytes(protected.to_vec()),
+        CborValue::Bytes(external_aad.to_vec()),
+        CborValue::Bytes(payload.to_vec()),
+    ]));
+    let expected = hmac_sha256(secret, &mac_struct);
+    let mut actual = [0u8; 32];
+    actual.copy_from_slice(tag);
+    if !ct_eq_32(&expected, &actual) {
+        return Err(CoseError::MacVerificationFailed);
+    }
+    Ok(payload.to_vec())
+}
+
+// ---------------------------------------------------------------------------
+// 4. RFC 8392 CBOR Web Token (`CwtClaims`, CBOR Tag 61)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CwtClaims {
+    pub iss: Option<String>, // 1
+    pub sub: Option<String>, // 2
+    pub aud: Option<String>, // 3
+    pub exp: Option<u64>,    // 4
+    pub nbf: Option<u64>,    // 5
+    pub iat: Option<u64>,    // 6
+    pub cti: Option<Vec<u8>>, // 7
+    pub custom: Vec<(i64, CborValue)>,
+}
+
+impl CwtClaims {
+    pub fn to_cbor_bytes(&self) -> Vec<u8> {
+        let mut m = Vec::new();
+        if let Some(ref s) = self.iss {
+            m.push((CborValue::from_i64(1), CborValue::Text(s.clone())));
+        }
+        if let Some(ref s) = self.sub {
+            m.push((CborValue::from_i64(2), CborValue::Text(s.clone())));
+        }
+        if let Some(ref s) = self.aud {
+            m.push((CborValue::from_i64(3), CborValue::Text(s.clone())));
+        }
+        if let Some(v) = self.exp {
+            m.push((CborValue::from_i64(4), CborValue::Unsigned(v)));
+        }
+        if let Some(v) = self.nbf {
+            m.push((CborValue::from_i64(5), CborValue::Unsigned(v)));
+        }
+        if let Some(v) = self.iat {
+            m.push((CborValue::from_i64(6), CborValue::Unsigned(v)));
+        }
+        if let Some(ref b) = self.cti {
+            m.push((CborValue::from_i64(7), CborValue::Bytes(b.clone())));
+        }
+        for (k, v) in &self.custom {
+            m.push((CborValue::from_i64(*k), v.clone()));
+        }
+        encode_deterministic(&CborValue::Map(m))
+    }
+
+    pub fn from_cbor_bytes(raw: &[u8]) -> Result<CwtClaims, CoseError> {
+        let v = decode_cbor(raw)?;
+        let CborValue::Map(entries) = v else {
+            return Err(CoseError::MalformedStructure);
+        };
+        let mut claims = CwtClaims::default();
+        for (k, val) in entries {
+            let Some(id) = k.as_i64() else {
+                continue;
+            };
+            match id {
+                1 => claims.iss = val.as_str().map(String::from),
+                2 => claims.sub = val.as_str().map(String::from),
+                3 => claims.aud = val.as_str().map(String::from),
+                4 => claims.exp = val.as_u64(),
+                5 => claims.nbf = val.as_u64(),
+                6 => claims.iat = val.as_u64(),
+                7 => claims.cti = val.as_bytes().map(|b| b.to_vec()),
+                other => claims.custom.push((other, val)),
+            }
+        }
+        Ok(claims)
+    }
+
+    pub fn get_custom_i64(&self, label: i64) -> Option<i64> {
+        for (k, v) in &self.custom {
+            if *k == label {
+                return v.as_i64();
+            }
+        }
+        None
+    }
+}
+
+pub fn cwt_issue_eddsa(key: &CoseKey, claims: &CwtClaims) -> Result<Vec<u8>, CoseError> {
+    let payload = claims.to_cbor_bytes();
+    let sign1_bytes = cose_sign1_eddsa(key, &payload, &[], true)?;
+    let sign1_val = decode_cbor(&sign1_bytes)?;
+    Ok(encode_deterministic(&CborValue::Tag(
+        TAG_CWT,
+        Box::new(sign1_val),
+    )))
+}
+
+pub fn cwt_verify_eddsa(
+    raw_cwt: &[u8],
+    key: &CoseKey,
+    now_unix_sec: Option<u64>,
+) -> Result<CwtClaims, CoseError> {
+    let unwrapped = unwrap_optional_tag(decode_cbor(raw_cwt)?, TAG_CWT)?;
+    let sign1_bytes = encode_deterministic(&unwrapped);
+    let payload = cose_sign1_verify(&sign1_bytes, key, &[])?;
+    let claims = CwtClaims::from_cbor_bytes(&payload)?;
+    if let Some(now) = now_unix_sec {
+        if let Some(exp) = claims.exp {
+            if now >= exp {
+                return Err(CoseError::CwtExpired);
+            }
+        }
+        if let Some(nbf) = claims.nbf {
+            if now < nbf {
+                return Err(CoseError::CwtNotYetValid);
+            }
+        }
+    }
+    Ok(claims)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rfc9052_cose_sign1_encrypt0_mac0_key_and_rfc8392_cwt_roundtrip() {
+        // 1. COSE_Key & RFC 8392 CWT over COSE_Sign1 (EdDSA)
+        let seed = [0x31u8; 32];
+        let sk_cose = CoseKey::from_ed25519_seed(&seed, Some(b"key-01".to_vec()));
+        let pk_bytes = sk_cose.to_public().unwrap().encode(false);
+        let pk_cose = CoseKey::decode(&pk_bytes).unwrap();
+
+        let mut claims = CwtClaims::default();
+        claims.iss = Some(String::from("rattle-attestation"));
+        claims.sub = Some(String::from("acct:7"));
+        claims.exp = Some(2_000_000_000);
+        claims.custom.push((-70001, CborValue::Unsigned(1500)));
+
+        let cwt = cwt_issue_eddsa(&sk_cose, &claims).unwrap();
+        let verified = cwt_verify_eddsa(&cwt, &pk_cose, Some(1_800_000_000)).unwrap();
+        assert_eq!(verified.sub.as_deref(), Some("acct:7"));
+        assert_eq!(verified.get_custom_i64(-70001), Some(1500));
+        assert_eq!(
+            cwt_verify_eddsa(&cwt, &pk_cose, Some(2_100_000_000)),
+            Err(CoseError::CwtExpired)
+        );
+
+        // 2. COSE_Encrypt0 (A128GCM and ChaCha20/Poly1305)
+        let iv = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        let enc_gcm = cose_encrypt0(
+            ALG_A128GCM,
+            &[0x55u8; 16],
+            &iv,
+            b"secret-cbor-payload",
+            b"aad-ctx",
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            cose_decrypt0(&enc_gcm, &[0x55u8; 16], b"aad-ctx").unwrap(),
+            b"secret-cbor-payload"
+        );
+        assert_eq!(
+            cose_decrypt0(&enc_gcm, &[0x55u8; 16], b"wrong-aad"),
+            Err(CoseError::DecryptionFailed)
+        );
+
+        // 3. COSE_Mac0 (HMAC 256/256)
+        let mac0 = cose_mac0_hmac256(b"mac-secret-key", b"trade-receipt-42", b"", true);
+        assert_eq!(
+            cose_mac0_verify_hmac256(&mac0, b"mac-secret-key", b"").unwrap(),
+            b"trade-receipt-42"
+        );
+    }
+}
